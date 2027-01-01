@@ -6,7 +6,7 @@ import re
 
 import net
 
-VERSION = "0.7.0"
+VERSION = "0.7.8"
 REPO = "wookhq/Lution"
 API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 

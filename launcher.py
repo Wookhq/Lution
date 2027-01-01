@@ -1,6 +1,7 @@
 # builds the command that actually starts sober
 
 import subprocess
+import time
 
 import paths
 import envvars
@@ -45,3 +46,17 @@ def launch(url=None, stdout=None, stderr=None, env=None):
     return subprocess.Popen(args, stdout=stdout, stderr=stderr,
                             env=sober.clean_env(env),
                             start_new_session=True)
+
+
+def quit():
+    try:
+        subprocess.run(["flatpak", "kill", paths.SOBER_APP_ID],
+                       capture_output=True, timeout=15,
+                       env=sober.clean_env())
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning(f"Could not close Sober ({e})")
+    for _ in range(20):
+        if not sober_is_running():
+            return True
+        time.sleep(0.25)
+    return False

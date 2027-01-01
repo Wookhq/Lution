@@ -1,42 +1,11 @@
 # Home
-SoberLauncher
-SoberSettings
-SoberGuide
+FriendsRow
+ContinueRow
+RecommendedRow
+FavouritesRow
 
-Subtitle = Play History
-PlayHistory
-
-# Launcher
-Subtitle = Environment Variables
-EnvVars
-
-Subtitle = Launch Screen
-Bootstrapper
-
-# Account
-Account
-
-# Marketplace
-Marketplace
-
-# Config
-Subtitle = FPS Limit
-FPSInput
-
-Subtitle = Lution theme
-ThemePicker
-
-Subtitle = Game Shortcuts
-ShortcutManager
-
-Subtitle = Backup & Restore
-BackupManager
-
-ResetAll
-
-# Servers
-Subtitle = Region & Server Selector
-ServerSelector
+# Games
+GamesBrowser
 
 # FastFlags
 Subtitle = Active FFlags
@@ -63,6 +32,51 @@ CursorPicker
 
 Subtitle = Custom Emote Wheel
 EmoteWheelPicker
+
+# Marketplace
+Marketplace
+
+# Config
+Subtitle = FPS Limit
+FPSInput
+
+Subtitle = Lution theme
+ThemePicker
+
+Subtitle = Game Shortcuts
+ShortcutManager
+
+Subtitle = Backup & Restore
+BackupManager
+
+ResetAll
+
+# Servers
+Subtitle = Region & Server Selector
+ServerSelector
+
+
+
+# Launcher
+RowStart
+SoberLauncher
+SoberSettings
+SoberGuide
+RowEnd
+
+Subtitle = Play History
+PlayHistory
+
+Subtitle = Environment Variables
+EnvVars
+
+Subtitle = Launch Screen
+Bootstrapper
+
+# Account
+Account
+
+
 
 # About
 VersionLabel

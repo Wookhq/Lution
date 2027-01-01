@@ -78,6 +78,8 @@ def get_widgets():
         w.INPUT_BG = INPUT_BG
         w.INPUT_FG = INPUT_FG
         w.INPUT_BORDER = INPUT_BORDER
+        w.BUTTON_BG = BUTTON_BG
+        w.BUTTON_FG = BUTTON_FG
         w.SCROLLBAR = SCROLLBAR
         w.SCROLLBAR_HOVER = SCROLLBAR_HOVER
         w.BODY_FONT = BODY_FONT
@@ -98,6 +100,11 @@ def get_widgets():
             "soberlauncher": w.build_soberlauncher,
             "sobersettings": w.build_sobersettings,
             "playhistory": w.build_playhistory,
+            "continuerow": w.build_continuerow,
+            "favouritesrow": w.build_favouritesrow,
+            "recommendedrow": w.build_recommendedrow,
+            "friendsrow": w.build_friendsrow,
+            "gamesbrowser": w.build_gamesbrowser,
             "marketplace": w.build_marketplace,
             "resetall": w.build_resetall,
             "backupmanager": w.build_backupmanager,
@@ -363,6 +370,34 @@ def parse_config(path):
         elif line == "PlayHistory":
             if current is not None:
                 pages[current].append(("playhistory",))
+
+        elif line == "ContinueRow":
+            if current is not None:
+                pages[current].append(("continuerow",))
+
+        elif line == "FavouritesRow":
+            if current is not None:
+                pages[current].append(("favouritesrow",))
+
+        elif line == "RecommendedRow":
+            if current is not None:
+                pages[current].append(("recommendedrow",))
+
+        elif line == "FriendsRow":
+            if current is not None:
+                pages[current].append(("friendsrow",))
+
+        elif line == "GamesBrowser":
+            if current is not None:
+                pages[current].append(("gamesbrowser",))
+
+        elif line == "RowStart":
+            if current is not None:
+                pages[current].append(("row_start",))
+
+        elif line == "RowEnd":
+            if current is not None:
+                pages[current].append(("row_end",))
 
         elif line == "Marketplace":
             if current is not None:
@@ -670,7 +705,18 @@ class Lution(tk.Tk):
                  anchor="w").pack(anchor="w", pady=(0, 8))
 
         group = None
+        row_frame = None
         group_inputs = []
+
+        def current_target():
+            if row_frame is not None:
+                return row_frame
+            return group if group is not None else page
+
+        def current_pad():
+            if row_frame is not None:
+                return 0
+            return 14 if group is not None else 0
 
         def new_group():
             frame = tk.Frame(page, bg=BG_ACTIVE, highlightthickness=1,
@@ -681,7 +727,15 @@ class Lution(tk.Tk):
         for widget in widgets_cfg:
             kind = widget[0]
 
-            if kind == "subtitle":
+            if kind == "row_start":
+                row_frame = tk.Frame(page, bg=BG)
+                row_frame._lution_row = True
+                row_frame.pack(anchor="w", fill="x", pady=(0, 6))
+
+            elif kind == "row_end":
+                row_frame = None
+
+            elif kind == "subtitle":
                 _, text = widget
                 group = new_group()
                 group_inputs = []
@@ -692,9 +746,9 @@ class Lution(tk.Tk):
 
             elif kind == "button":
                 _, label, script, static_args = widget
-                target = group if group is not None else page
+                target = current_target()
                 inputs_snapshot = list(group_inputs)
-                pad = 14 if group is not None else 0
+                pad = current_pad()
                 btn = self.make_button(
                     target, label,
                     command=lambda s=script, sa=static_args, ins=inputs_snapshot:
@@ -703,8 +757,8 @@ class Lution(tk.Tk):
 
             elif kind == "textbox":
                 _, label, placeholder = widget
-                target = group if group is not None else page
-                pad = 14 if group is not None else 0
+                target = current_target()
+                pad = current_pad()
                 tk.Label(target, text=label, bg=BG_ACTIVE if group else BG,
                          fg=FG, font=BODY_FONT).pack(anchor="w", padx=pad,
                                                        pady=(6, 2))
@@ -744,8 +798,8 @@ class Lution(tk.Tk):
 
             elif kind == "selection":
                 _, label, options = widget
-                target = group if group is not None else page
-                pad = 14 if group is not None else 0
+                target = current_target()
+                pad = current_pad()
                 tk.Label(target, text=label, bg=BG_ACTIVE if group else BG,
                          fg=FG, font=BODY_FONT).pack(anchor="w", padx=pad,
                                                        pady=(6, 2))
@@ -758,8 +812,8 @@ class Lution(tk.Tk):
 
             elif kind == "image":
                 _, filename, caption = widget
-                target = group if group is not None else page
-                pad = 14 if group is not None else 0
+                target = current_target()
+                pad = current_pad()
                 img_path = BASE / filename
                 if img_path.exists():
                     raw = tk.PhotoImage(file=str(img_path))
@@ -775,8 +829,8 @@ class Lution(tk.Tk):
                              anchor="w").pack(anchor="w", padx=pad, pady=(0, 10))
 
             else:
-                target = group if group is not None else page
-                pad = 14 if group is not None else 0
+                target = current_target()
+                pad = current_pad()
                 _, builders = get_widgets()
                 builder = builders.get(kind)
                 if builder is not None:

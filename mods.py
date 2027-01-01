@@ -70,7 +70,7 @@ def _mod_file_list(mod_path):
                 parts = [p for p in name.split("/") if p]
                 if name.startswith("/") or ".." in parts:
                     continue
-                for prefix in ("content/", "ExtraContent/", "PlatformContent/"):
+                for prefix in tuple(root + "/" for root in CONTENT_ROOTS):
                     if prefix in name:
                         idx = name.index(prefix)
                         files.add(name[idx:])
@@ -153,7 +153,7 @@ def install_mod(mod_path):
         if content_dir is None:
             return False, (
                 "Invalid mod structure.\n"
-                "Mod archive must contain a 'content' or 'ExtraContent' directory."
+                "Mod archive must contain a 'content', 'ExtraContent', 'PlatformContent', or 'android' directory."
             )
 
         copied = []
@@ -297,7 +297,7 @@ def reapply_mods():
             failed.append(name)
     return failed
 
-CONTENT_ROOTS = ("content", "ExtraContent", "PlatformContent")
+CONTENT_ROOTS = ("content", "ExtraContent", "PlatformContent", "android")
 
 def _find_content_dir(base_dir):
     if any((base_dir / n).exists() for n in CONTENT_ROOTS):

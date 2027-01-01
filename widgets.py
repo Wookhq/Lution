@@ -9,6 +9,7 @@ import paths
 import re
 import subprocess
 import threading
+import time
 import webbrowser
 import zipfile
 from pathlib import Path
@@ -41,11 +42,14 @@ BORDER = "#161616"
 INPUT_BG = "#1a1a1a"
 INPUT_FG = "#e0e0e0"
 INPUT_BORDER = "#161616"
+BUTTON_BG = "#8D7EDC"
+BUTTON_FG = "#0a0a0a"
 SCROLLBAR = "#3a3a3a"
 SCROLLBAR_HOVER = "#5a5a5a"
 BODY_FONT = ("TkDefaultFont", 13)
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+_home_refreshors = []
 
 USER_PRESETS_FILE = paths.STATE_DIR / "fflag_user_presets.json"
 THEME_PRESETS_FILE = BASE / "theme_presets.json"
@@ -1430,6 +1434,14 @@ def build_themepicker(app, parent, pad):
 
         _fit(name_win, 350, 150)
 
+    def save_colors():
+        colors = {}
+        for key in themes.COLOR_KEYS:
+            val = entries[key].get().strip()
+            if themes._valid_color(val):
+                colors[key] = val
+        apply_colors(colors)
+
     def restore_default():
         themes.save_theme(dict(themes.DEFAULTS))
         for key in themes.COLOR_KEYS:
@@ -1445,6 +1457,7 @@ def build_themepicker(app, parent, pad):
     btn_row = tk.Frame(parent, bg=parent["bg"])
     btn_row.pack(anchor="w", padx=pad, pady=(0, 6))
 
+    app.make_button(btn_row, "Save", command=save_colors).pack(side="left", padx=(0, 8))
     app.make_button(btn_row, "Browse presets", command=open_preset_window).pack(side="left", padx=(0, 8))
     app.make_button(btn_row, "Save as preset", command=save_as_preset).pack(side="left", padx=(0, 8))
     app.make_button(btn_row, "Restore default", command=restore_default, bg=ERROR, fg="#0a0a0a").pack(side="left")
@@ -1735,6 +1748,7 @@ def build_modmanager(app, parent, pad):
             "  * content\n"
             "  * ExtraContent\n"
             "  * PlatformContent\n"
+            "  * android\n"
             "\n"
             "when installing a mod, you have to first select a mod in "
             "the mods list and then click install mod, which will be "
@@ -1883,6 +1897,1314 @@ def build_soundmods(app, parent, pad):
                       bg=ERROR, fg="#0a0a0a"
                       ).pack(anchor="w", padx=pad, pady=(0, 14))
 
+def refresh_home_widgets():
+    for loader in list(_home_refreshors):
+        try:
+            loader()
+        except Exception as e:
+            log.warning(f"Could not refresh home widget: {e}")
+
+
+def _build_game_row(app, parent, pad, title, kind):
+    import math
+    import threading
+    from tkinter import font as tkfont
+
+    import accounts
+    import bootstrapper
+    import log
+
+    def shade(color, delta):
+        try:
+            r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
+        except (TypeError, ValueError):
+            return color
+        lum = (r * 299 + g * 587 + b * 114) // 1000
+        step = delta if lum < 128 else -delta
+        return "#{:02x}{:02x}{:02x}".format(
+            max(0, min(255, r + step)),
+            max(0, min(255, g + step)),
+            max(0, min(255, b + step)))
+
+    ROW_BG = BG_ACTIVE
+    TILE_BG = shade(BG_ACTIVE, 16)
+    ROW_TEXT = FG
+    ROW_DIM = FG_DIM
+    PLAY_BG = ACCENT
+    try:
+        PLAY_HOVER = "#{:02x}{:02x}{:02x}".format(
+            min(255, int(ACCENT[1:3], 16) + 24),
+            min(255, int(ACCENT[3:5], 16) + 24),
+            min(255, int(ACCENT[5:7], 16) + 24))
+    except (TypeError, ValueError):
+        PLAY_HOVER = ACCENT
+    ARROW_BG = TILE_BG
+
+    PAD_X = 18
+    HEADER_H = 48
+    ICON_W = 150
+    NAME_Y = ICON_W + 8
+    PLAY_Y = ICON_W + 44
+    PLAY_H = 36
+    TILE_H = PLAY_Y + PLAY_H + 8
+    GAP = 14
+    TILE_W = ICON_W
+    COLLAPSED_H = HEADER_H + TILE_H + 14
+
+    name_font = ("TkDefaultFont", 10)
+    measure_font = tkfont.Font(font=name_font)
+
+    holder = {"photos": {}, "labels": {}}
+    state = {"games": [], "loading": True, "error": None,
+             "offset": 0, "hover": -1, "expanded": False,
+             "height": COLLAPSED_H, "width": 0,
+             "tile_boxes": [], "arrows": [], "hover_items": {},
+             "icon_items": {}, "icon_after": None, "requested": set(),
+             "see_all_box": None, "refresh_box": None, "press": None,
+             "dragged": False, "load_id": 0, "retry_button": None}
+
+    canvas = tk.Canvas(parent, bg=parent["bg"], highlightthickness=0,
+                       height=COLLAPSED_H)
+    canvas.pack(anchor="w", fill="x", padx=pad, pady=(0, 14))
+
+    def get_label(uid, name):
+        if uid not in holder["labels"]:
+            holder["labels"][uid] = "\n".join(wrap_lines(name, ICON_W))
+        return holder["labels"][uid]
+
+    def fit_line(text):
+        while text and measure_font.measure(text + "…") > ICON_W:
+            text = text[:-1]
+        return text.rstrip() + "…" if text else "…"
+
+    def wrap_lines(text, width, max_lines=2):
+        words = str(text or "Experience").split()
+        lines, cur, truncated = [], "", False
+        for word in words:
+            trial = f"{cur} {word}".strip()
+            if not cur or measure_font.measure(trial) <= width:
+                cur = trial
+            elif len(lines) + 1 < max_lines:
+                lines.append(cur)
+                cur = word
+            else:
+                truncated = True
+                break
+        if cur:
+            lines.append(fit_line(cur)
+                         if truncated or measure_font.measure(cur) > width else cur)
+        return lines or ["Experience"]
+
+    def draw_tile(x, y, game, hovered, idx):
+        uid = game.get("universe_id")
+        bg_id = canvas.create_rectangle(x - 4, y - 4, x + ICON_W + 4,
+                                        y + TILE_H + 2,
+                                        fill=TILE_BG if hovered else ROW_BG,
+                                        outline="")
+        canvas.create_rectangle(x, y, x + ICON_W, y + ICON_W,
+                                fill=TILE_BG, outline="")
+
+        initial = str(game.get("name") or "?")[:1].upper()
+        canvas.create_text(x + ICON_W // 2, y + ICON_W // 2,
+                           text=initial, fill=ROW_DIM,
+                           font=("TkDefaultFont", 36, "bold"),
+                           tags="tile")
+        img = holder["photos"].get(uid)
+        img_id = canvas.create_image(x, y, anchor="nw", tags="tile")
+        if img:
+            canvas.itemconfigure(img_id, image=img)
+        state["icon_items"].setdefault(uid, []).append(img_id)
+
+        canvas.create_text(x, y + NAME_Y, anchor="nw", tags="tile",
+                           fill=ROW_TEXT, font=name_font,
+                           text=get_label(uid, game.get("name")))
+
+        bx0, by0 = x, y + PLAY_Y
+        play_id = canvas.create_rectangle(bx0, by0, bx0 + ICON_W,
+                                          by0 + PLAY_H,
+                                          fill=PLAY_HOVER if hovered else PLAY_BG,
+                                          outline="", tags="tile")
+        px, py = bx0 + ICON_W // 2, by0 + PLAY_H // 2
+        canvas.create_polygon(px - 7, py - 10, px - 7, py + 10,
+                              px + 11, py, fill=BUTTON_FG, outline="",
+                              tags="tile")
+        state["hover_items"][idx] = (bg_id, play_id)
+
+    def draw():
+        if not canvas.winfo_exists():
+            return
+        state["tile_boxes"] = []
+        state["arrows"] = []
+        state["hover_items"] = {}
+        state["icon_items"] = {}
+        state["see_all_box"] = None
+        state["refresh_box"] = None
+        canvas.delete("all")
+        old_retry = state.get("retry_button")
+        if old_retry is not None and old_retry.winfo_exists():
+            if state["games"] or state["loading"]:
+                old_retry.destroy()
+                state["retry_button"] = None
+
+        real_w = canvas.winfo_width()
+        state["width"] = real_w
+        w = max(real_w, 420)
+        games = state["games"]
+        expanded = state["expanded"]
+        if not games and not state["loading"]:
+            height = HEADER_H + 112
+        else:
+            rows = 1
+            cols = 1
+            if expanded and games:
+                cols = max(1, (w - 2 * PAD_X + GAP) // (TILE_W + GAP))
+                rows = max(1, math.ceil(len(games) / cols))
+            height = HEADER_H + rows * (TILE_H + 6) + 8
+        if height != state["height"]:
+            state["height"] = height
+            canvas.configure(height=height)
+
+        canvas.create_rectangle(0, 0, w, height, fill=ROW_BG, outline="")
+        canvas.create_text(PAD_X, 20, anchor="nw", text=title,
+                           fill=ROW_TEXT,
+                           font=("TkDefaultFont", 16, "bold"))
+
+        if games and state["error"]:
+            canvas.create_text(PAD_X + 100, 25, anchor="nw",
+                               text=state["error"][:64],
+                               fill=ROW_DIM,
+                               font=("TkDefaultFont", 10))
+
+        if games:
+            see_all = "Show Less" if expanded else "See All  ›"
+            canvas.create_text(w - 18, 24, anchor="ne", text=see_all,
+                               fill=ROW_DIM,
+                               font=("TkDefaultFont", 11, "bold"),
+                               tags="see_all")
+            state["see_all_box"] = (w - 110, 6, w - 8, 40)
+
+        y = HEADER_H
+        if state["loading"]:
+            for i in range(6):
+                x = PAD_X - state["offset"] + i * (TILE_W + GAP)
+                if x > w or x + ICON_W < 0:
+                    continue
+                canvas.create_rectangle(x, y, x + ICON_W, y + ICON_W,
+                                        fill=TILE_BG, outline="")
+                canvas.create_rectangle(x, y + NAME_Y,
+                                        x + ICON_W - 24, y + NAME_Y + 10,
+                                        fill=TILE_BG, outline="")
+                canvas.create_rectangle(x, y + PLAY_Y, x + ICON_W,
+                                        y + PLAY_Y + PLAY_H,
+                                        fill=PLAY_BG, outline="")
+            return
+
+        if not games:
+            msg = state["error"] or f"No {title} games yet"
+            canvas.create_text(PAD_X, y + 16, anchor="nw", text=msg,
+                               fill=ROW_DIM, font=("TkDefaultFont", 11),
+                               width=max(200, w - 2 * PAD_X),
+                               justify="left")
+            retry = state.get("retry_button")
+            if retry is None or not retry.winfo_exists():
+                retry = app.make_button(canvas, "Retry",
+                                       command=lambda: load(refresh=True),
+                                       padx=8, pady=2)
+                state["retry_button"] = retry
+            retry.place(in_=canvas, x=PAD_X - 8, y=y + 70)
+            state["hover"] = -1
+            return
+
+        total_w = 2 * PAD_X + len(games) * TILE_W + (len(games) - 1) * GAP
+        max_offset = max(0, total_w - w)
+        state["offset"] = max(0, min(state["offset"], max_offset))
+
+        for idx, game in enumerate(games):
+            if expanded:
+                x = PAD_X + (idx % cols) * (TILE_W + GAP)
+                ty = y + (idx // cols) * (TILE_H + 6)
+            else:
+                x = PAD_X - state["offset"] + idx * (TILE_W + GAP)
+                ty = y
+                if x > w or x + ICON_W < 0:
+                    continue
+            draw_tile(x, ty, game, hovered=(idx == state["hover"]), idx=idx)
+            state["tile_boxes"].append(
+                (x - 4, ty - 4, x + ICON_W + 4, ty + TILE_H + 2, idx))
+
+        if not expanded and max_offset > 0:
+            arrow_y = HEADER_H + TILE_H // 2
+            if state["offset"] > 0:
+                _draw_arrow("left", 26, arrow_y)
+            if state["offset"] < max_offset:
+                _draw_arrow("right", w - 26, arrow_y)
+        schedule_icons()
+
+    def _draw_arrow(side, cx, cy):
+        r = 18
+        canvas.create_rectangle(cx - r, cy - r, cx + r, cy + r,
+                                fill=ARROW_BG, outline="", tags="arrow")
+        canvas.create_text(cx, cy - 1,
+                           text="‹" if side == "left" else "›",
+                           fill=ROW_TEXT,
+                           font=("TkDefaultFont", 20, "bold"),
+                           tags="arrow")
+        state["arrows"].append((side, cx - r, cy - r, cx + r, cy + r))
+
+    def hit(box, x, y):
+        return box is not None and box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+    def tile_at(x, y):
+        for bx0, by0, bx1, by1, idx in state["tile_boxes"]:
+            if bx0 <= x <= bx1 and by0 <= y <= by1:
+                return idx
+        return -1
+
+    def set_hover(hover):
+        old = state["hover"]
+        if old == hover:
+            return
+        items = state["hover_items"]
+        if old in items:
+            bg_id, play_id = items[old]
+            canvas.itemconfigure(bg_id, fill=ROW_BG)
+            canvas.itemconfigure(play_id, fill=PLAY_BG)
+        if hover in items:
+            bg_id, play_id = items[hover]
+            canvas.itemconfigure(bg_id, fill=TILE_BG)
+            canvas.itemconfigure(play_id, fill=PLAY_HOVER)
+        state["hover"] = hover
+
+    def on_motion(e):
+        hover = tile_at(e.x, e.y)
+        interactive = hover >= 0 or any(hit(a[1:], e.x, e.y)
+                                        for a in state["arrows"]) \
+            or hit(state["see_all_box"], e.x, e.y) \
+            or hit(state["refresh_box"], e.x, e.y)
+        canvas.configure(cursor="hand2" if interactive else "")
+        set_hover(hover)
+
+    def on_press(e):
+        state["press"] = (e.x, e.y, state["offset"])
+        state["dragged"] = False
+
+    def on_drag(e):
+        press = state["press"]
+        if not press or state["expanded"] or not state["games"]:
+            return
+        dx = e.x - press[0]
+        if abs(dx) > 6:
+            state["dragged"] = True
+            state["offset"] = max(0, press[2] - dx)
+            state["hover"] = -1
+            draw()
+
+    def on_release(e):
+        press = state["press"]
+        state["press"] = None
+        dragged = state["dragged"]
+        state["dragged"] = False
+        if dragged:
+            return
+
+        for side, x0, y0, x1, y1 in state["arrows"]:
+            if hit((x0, y0, x1, y1), e.x, e.y):
+                step = 2 * (TILE_W + GAP)
+                state["offset"] += -step if side == "left" else step
+                state["hover"] = -1
+                draw()
+                return
+
+        if hit(state["see_all_box"], e.x, e.y):
+            state["expanded"] = not state["expanded"]
+            state["offset"] = 0
+            state["hover"] = -1
+            draw()
+            return
+
+        if hit(state["refresh_box"], e.x, e.y):
+            load(refresh=True)
+            return
+
+        idx = tile_at(e.x, e.y)
+        if idx < 0:
+            return
+        game = state["games"][idx]
+        place_id = game.get("place_id")
+        if not place_id:
+            return
+        log.info(f"{title}: launching {game.get('name')} ({place_id})")
+        bootstrapper.open_in(
+            app, url=f"roblox://experiences/start?placeId={place_id}")
+
+    def on_configure(e):
+        if e.width != state["width"]:
+            draw()
+
+    canvas.bind("<Configure>", on_configure)
+    canvas.bind("<Motion>", on_motion)
+    canvas.bind("<Leave>", lambda e: set_hover(-1))
+    canvas.bind("<ButtonPress-1>", on_press)
+    canvas.bind("<B1-Motion>", on_drag)
+    canvas.bind("<ButtonRelease-1>", on_release)
+    for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        canvas.bind(event, lambda e: schedule_icons(250))
+
+    def visible_uids():
+        w = canvas.winfo_width() or 420
+        uids = []
+        for bx0, by0, bx1, by1, idx in state["tile_boxes"]:
+            if bx1 < -ICON_W or bx0 > w + ICON_W:
+                continue
+            game = state["games"][idx]
+            uid = game.get("universe_id")
+            if uid and uid not in holder["photos"] \
+                    and uid not in state["requested"]:
+                uids.append(uid)
+        return uids
+
+    def load_visible_icons():
+        state["icon_after"] = None
+        uids = visible_uids()
+        if not uids:
+            return
+        state["requested"].update(uids)
+        load_icons(uids, state["load_id"])
+
+    def schedule_icons(delay=700):
+        if state["icon_after"] is not None:
+            try:
+                app.after_cancel(state["icon_after"])
+            except tk.TclError:
+                pass
+        state["icon_after"] = app.after(delay, load_visible_icons)
+
+    def load_icons(uids, load_id):
+        uids = [u for u in uids if u and u not in holder["photos"]]
+        if not uids:
+            return
+
+        def on_batch(batch):
+            def apply():
+                if load_id != state["load_id"] or not canvas.winfo_exists():
+                    return
+                changed = []
+                for uid, path in batch.items():
+                    uid = int(uid)
+                    if not path:
+                        continue
+                    for game in state["games"]:
+                        if game.get("universe_id") == uid \
+                                and not game.get("icon"):
+                            game["icon"] = path
+                    try:
+                        img = tk.PhotoImage(file=path)
+                        if img.width() != ICON_W or img.height() != ICON_W:
+                            factor = max(1, (max(img.width(), img.height())
+                                             + ICON_W - 1) // ICON_W)
+                            img = img.subsample(factor, factor)
+                    except (tk.TclError, OSError):
+                        continue
+                    holder["photos"][uid] = img
+                    changed.append((uid, img))
+                for uid, img in changed:
+                    for item_id in state["icon_items"].get(uid, ()):
+                        canvas.itemconfigure(item_id, image=img)
+            app.after(0, apply)
+
+        try:
+            accounts.download_game_icons(uids, on_batch=on_batch)
+        except Exception as e:
+            log.debug(f"{title} icon download failed: {e}")
+
+    def load(refresh=False):
+        state["loading"] = True
+        state["error"] = None
+        state["requested"].clear()
+        state["load_id"] += 1
+        load_id = state["load_id"]
+        draw()
+
+        def worker():
+            try:
+                games = accounts.omni_games(kind, refresh=refresh)
+                err = None
+            except Exception as e:
+                log.warning(f"{title} row failed: {e}")
+                games, err = [], str(e)
+
+            def done():
+                if load_id != state["load_id"] or not canvas.winfo_exists():
+                    return
+                state.update(loading=False, games=games, error=err,
+                             offset=0, hover=-1)
+                draw()
+
+            app.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh_row():
+        if canvas.winfo_exists():
+            load(refresh=True)
+
+    _home_refreshors.append(refresh_row)
+
+    def _on_destroy(event):
+        if event.widget is canvas:
+            try:
+                _home_refreshors.remove(refresh_row)
+            except ValueError:
+                pass
+
+    canvas.bind("<Destroy>", _on_destroy, add="+")
+
+    def on_page_shown(page_name):
+        if page_name == "Home" and not state["games"] and not state["loading"]:
+            load()
+
+    try:
+        app.page_shown_listeners.append(on_page_shown)
+    except AttributeError:
+        pass
+
+    load()
+
+
+def build_continuerow(app, parent, pad):
+    _build_game_row(app, parent, pad, "Continue", "continue")
+
+
+def build_favouritesrow(app, parent, pad):
+    _build_game_row(app, parent, pad, "Favourites", "favourites")
+
+
+def build_recommendedrow(app, parent, pad):
+    _build_game_row(app, parent, pad, "Recommended for You", "recommended")
+
+
+def build_friends(app, parent, pad):
+    import threading
+    import accounts
+    import log
+
+    holder = {"images": []}
+    frame = tk.Frame(parent, bg=parent["bg"])
+    frame.pack(anchor="w", fill="x", padx=pad, pady=(0, 8))
+    body = tk.Frame(frame, bg=parent["bg"])
+    body.pack(anchor="w", fill="x")
+
+    def clear(target):
+        for w in target.winfo_children():
+            w.destroy()
+
+    def friend_avatar(path):
+        if not path:
+            return None
+        try:
+            img = tk.PhotoImage(file=path)
+        except tk.TclError:
+            return None
+        return _fit_icon(img, 75)
+
+    from tkinter import font as tkfont
+
+    base_font = tkfont.nametofont("TkDefaultFont")
+    name_font = base_font.copy()
+    name_font.configure(size=10, weight="bold")
+    status_font = base_font.copy()
+    status_font.configure(size=9)
+
+    def fit_text(text, font, max_px):
+        text = str(text)
+        if font.measure(text) <= max_px:
+            return text
+        while text and font.measure(text + "…") > max_px:
+            text = text[:-1]
+        return text + "…"
+
+    def confirm_join(name, game, url):
+        win = tk.Toplevel(app, bg=BG)
+        win.title("Join friend")
+        win.transient(app)
+        tk.Label(win, text=f"{name} is playing {game}, join them?",
+                 bg=BG, fg=FG, font=BODY_FONT, wraplength=340,
+                 justify="center").pack(anchor="n", padx=20, pady=(20, 16))
+        row = tk.Frame(win, bg=BG)
+        row.pack(fill="x", padx=20, pady=(0, 18))
+
+        def yes():
+            win.destroy()
+            if url:
+                bootstrapper.open_in(app, url=url)
+
+        def no():
+            win.destroy()
+
+        app.make_button(row, "Yes", command=yes, padx=16, pady=6
+                        ).pack(side="right", padx=(8, 0))
+        app.make_button(row, "No", command=no, padx=16, pady=6
+                        ).pack(side="right")
+        _fit(win, 380, 150)
+        win.resizable(False, False)
+        win.update_idletasks()
+        try:
+            win.grab_set()
+        except tk.TclError:
+            pass
+
+    def render_loading():
+        clear(body)
+        header = tk.Frame(body, bg=body["bg"])
+        header.pack(anchor="w", fill="x", pady=(0, 4))
+        tk.Label(header, text="Friends", bg=body["bg"], fg=FG,
+                 font=("TkDefaultFont", 13, "bold"), anchor="w"
+                 ).pack(side="left")
+        tk.Label(body, text="loading friends...", bg=body["bg"],
+                 fg=FG_DIM, font=("TkDefaultFont", 10)
+                 ).pack(anchor="w", padx=4, pady=(0, 4))
+
+    def render_friends(data):
+        clear(body)
+        friends = list(data.get("friends") or [])
+        presence = data.get("presence") or {}
+        avatars = data.get("avatars") or {}
+
+        def rank(friend):
+            kind = (presence.get(friend["id"]) or {}).get(
+                "type", accounts.OFFLINE)
+            return {accounts.IN_GAME: 0, accounts.ONLINE: 1}.get(kind, 2)
+
+        friends.sort(key=lambda f: (rank(f), f["display_name"].lower()))
+
+        header = tk.Frame(body, bg=body["bg"])
+        header.pack(anchor="w", fill="x", pady=(0, 4))
+        tk.Label(header, text=f"Friends ({len(friends)})", bg=body["bg"],
+                 fg=FG, font=("TkDefaultFont", 13, "bold"), anchor="w"
+                 ).pack(side="left")
+        app.make_button(header, "Refresh",
+                        command=refresh_home_widgets,
+                        padx=8, pady=2).pack(side="right")
+
+        if not friends:
+            tk.Label(body, text="haha you have no friends L bozo",
+                     bg=body["bg"], fg=FG_DIM,
+                     font=("TkDefaultFont", 10)).pack(anchor="w", padx=4)
+            return
+
+        rail_state = {"offset": 0, "max_offset": 0, "press": None,
+                      "drag": False, "images": [], "cards": [],
+                      "arrows": []}
+        canvas = tk.Canvas(body, bg=body["bg"], highlightthickness=0,
+                          height=150)
+        canvas.pack(anchor="w", fill="x", pady=(2, 0))
+
+        card_w = 128
+        gap = 8
+        avatar_size = 75
+        rail_y = 4
+
+        def draw_arrows():
+            for item in canvas.find_withtag("arrow"):
+                canvas.delete(item)
+            rail_state["arrows"] = []
+            if rail_state["max_offset"] <= 0:
+                return
+            w = max(canvas.winfo_width(), 420)
+            arrow_y = 75
+            if rail_state["offset"] > 0:
+                canvas.create_rectangle(8, arrow_y - 18, 44, arrow_y + 18,
+                                        fill=BG_ACTIVE, outline="",
+                                        tags="arrow")
+                canvas.create_text(26, arrow_y - 1, text="‹", fill=FG,
+                                  font=("TkDefaultFont", 20, "bold"),
+                                  tags="arrow")
+                rail_state["arrows"].append((8, arrow_y - 18, 44,
+                                            arrow_y + 18, "left"))
+            if rail_state["offset"] < rail_state["max_offset"]:
+                canvas.create_rectangle(w - 44, arrow_y - 18, w - 8,
+                                        arrow_y + 18, fill=BG_ACTIVE,
+                                        outline="", tags="arrow")
+                canvas.create_text(w - 26, arrow_y - 1, text="›",
+                                  fill=FG,
+                                  font=("TkDefaultFont", 20, "bold"),
+                                  tags="arrow")
+                rail_state["arrows"].append((w - 44, arrow_y - 18, w - 8,
+                                            arrow_y + 18, "right"))
+
+        def draw():
+            if not canvas.winfo_exists():
+                return
+            canvas.delete("all")
+            rail_state["images"].clear()
+            rail_state["cards"] = []
+            rail_state["arrows"] = []
+            w = max(canvas.winfo_width(), 420)
+            total = len(friends) * card_w + max(0, len(friends) - 1) * gap
+            rail_state["max_offset"] = max(0, total - w)
+            rail_state["offset"] = max(0, min(rail_state["offset"],
+                                             rail_state["max_offset"]))
+
+            for idx, friend in enumerate(friends):
+                x = 12 - rail_state["offset"] + idx * (card_w + gap)
+                here = presence.get(friend["id"]) or {}
+                label, kind = accounts.status_text(here)
+                avatar_path = avatars.get(str(friend["id"]))
+                avatar = friend_avatar(avatar_path) if avatar_path else None
+                if avatar:
+                    rail_state["images"].append(avatar)
+                    canvas.create_image(
+                        x + (card_w - avatar_size) // 2, rail_y,
+                        image=avatar, anchor="nw", tags=("rail",))
+                else:
+                    ax = x + (card_w - avatar_size) // 2
+                    canvas.create_text(ax + avatar_size // 2,
+                                      rail_y + avatar_size // 2,
+                                      text="?", fill=FG_DIM,
+                                      font=("TkDefaultFont", 20, "bold"),
+                                      tags=("rail",))
+
+                location = here.get("location") or ""
+                game_name = location or "Unknown game"
+                name = fit_text(friend["display_name"] or friend["name"]
+                                or "Friend", name_font, 120)
+                if kind == accounts.IN_GAME:
+                    status = fit_text(game_name, status_font, 120)
+                else:
+                    status = fit_text(label, status_font, 120)
+                canvas.create_text(
+                    x + card_w // 2, rail_y + avatar_size + 8,
+                    text=name, fill=FG, font=name_font,
+                    justify="center", tags=("rail",))
+                canvas.create_text(
+                    x + card_w // 2, rail_y + avatar_size + 32,
+                    text=status,
+                    fill=ACCENT if kind in (accounts.IN_GAME, accounts.ONLINE) else FG_DIM,
+                    font=status_font, justify="center", tags=("rail",))
+
+                if kind == accounts.IN_GAME:
+                    url = accounts.join_url(here)
+
+                    def join(target=url, who=friend["display_name"]):
+                        if not target:
+                            return
+                        log.info(f"Friends: joining {who}")
+                        bootstrapper.open_in(app, url=target)
+
+                    rail_state["cards"].append(
+                        (x, rail_y - 2, x + card_w, rail_y + 140,
+                         url, friend["display_name"], game_name))
+
+            draw_arrows()
+
+        def on_configure(event):
+            if event.width != rail_state.get("width"):
+                rail_state["width"] = event.width
+                draw()
+
+        def hit(box, x, y):
+            return box is not None and box[0] <= x <= box[2] \
+                and box[1] <= y <= box[3]
+
+        def on_motion(e):
+            interactive = any(hit(b[0:4], e.x, e.y)
+                              for b in rail_state["cards"] + rail_state["arrows"])
+            canvas.configure(cursor="hand2" if interactive else "")
+
+        def on_press(e):
+            rail_state["press"] = (e.x, e.y, rail_state["offset"])
+            rail_state["drag"] = False
+
+        def on_drag(e):
+            press = rail_state["press"]
+            if not press:
+                return
+            dx = e.x - press[0]
+            if abs(dx) <= 6:
+                return
+            rail_state["drag"] = True
+            new_offset = max(0, min(press[2] - dx,
+                                   rail_state["max_offset"]))
+            delta = rail_state["offset"] - new_offset
+            if delta:
+                canvas.move("rail", delta, 0)
+                rail_state["offset"] = new_offset
+            draw_arrows()
+
+        def on_release(e):
+            rail_state["press"] = None
+            dragged = rail_state["drag"]
+            rail_state["drag"] = False
+            if dragged:
+                draw()
+                return
+            for box in rail_state["arrows"]:
+                if hit(box[0:4], e.x, e.y):
+                    step = 2 * (card_w + gap)
+                    rail_state["offset"] = max(0, min(
+                        rail_state["offset"] - step if box[4] == "left"
+                        else rail_state["offset"] + step,
+                        rail_state["max_offset"]))
+                    draw()
+                    return
+            for box in rail_state["cards"]:
+                if hit(box[0:4], e.x, e.y):
+                    log.info(f"Friends: join requested for {box[5]}")
+                    confirm_join(box[5], box[6], box[4])
+                    return
+
+        canvas.bind("<Configure>", on_configure)
+        canvas.bind("<Motion>", on_motion)
+        canvas.bind("<ButtonPress-1>", on_press)
+        canvas.bind("<B1-Motion>", on_drag)
+        canvas.bind("<ButtonRelease-1>", on_release)
+        draw()
+
+    state = {"loaded": False, "loading": False, "load_id": 0}
+
+    def load(refresh=False):
+        if state["loading"]:
+            return
+        state["loading"] = True
+        load_id = state["load_id"] + 1
+        state["load_id"] = load_id
+
+        def worker():
+            try:
+                data = accounts.fetch_all(refresh=refresh)
+                err = None
+            except Exception as e:
+                log.warning(f"Friends widget failed: {e}")
+                data, err = None, str(e)
+
+            def done():
+                if load_id != state["load_id"] or not body.winfo_exists():
+                    return
+                state["loading"] = False
+                if err:
+                    state["loaded"] = False
+                    clear(body)
+                    row = tk.Frame(body, bg=body["bg"])
+                    row.pack(anchor="w", fill="x", padx=4, pady=4)
+                    tk.Label(row, text=f"Could not load friends: {err}",
+                             bg=body["bg"], fg=ERROR,
+                             font=("TkDefaultFont", 10), wraplength=560,
+                             justify="left").pack(side="left", anchor="w")
+                    app.make_button(row, "Retry",
+                                    command=lambda: load(refresh=True),
+                                    bg=BUTTON_BG, fg=BUTTON_FG,
+                                    padx=8, pady=2).pack(side="right",
+                                                         padx=(8, 0))
+                    return
+                state["loaded"] = True
+                render_friends(data)
+
+            app.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh():
+        if body.winfo_exists():
+            load(refresh=True)
+
+    _home_refreshors.append(refresh)
+
+    def _on_destroy(event):
+        if event.widget is body:
+            try:
+                _home_refreshors.remove(refresh)
+            except ValueError:
+                pass
+
+    body.bind("<Destroy>", _on_destroy, add="+")
+
+    def on_page_shown(page_name):
+        if page_name == "Home" and not state["loaded"] \
+                and not state["loading"]:
+            load()
+
+    try:
+        app.page_shown_listeners.append(on_page_shown)
+    except AttributeError:
+        pass
+
+    render_loading()
+    load()
+
+
+def build_friendsrow(app, parent, pad):
+    build_friends(app, parent, pad)
+
+
+def build_gamesbrowser(app, parent, pad):
+    import math
+    import threading
+    from tkinter import font as tkfont
+
+    import accounts
+    import bootstrapper
+    import log
+
+    ALL_GENRES = "All Genres"
+    ALL_MATURITY = "All Maturity"
+    MIN_PLAYERS = {"Any Players": 0, "100+ Players": 100,
+                   "1,000+ Players": 1000, "10,000+ Players": 10000,
+                   "100,000+ Players": 100000}
+    ORDERS = ("Default Order", "Most Playing", "Top Rated")
+    COMMON_GENRES = ("Action", "Adventure", "Building", "Fighting", "Horror",
+                     "Obby & Platformer", "Party & Casual", "RPG",
+                     "Roleplay & Avatar Sim", "Shooter", "Shopping",
+                     "Simulation", "Sports & Racing", "Strategy", "Survival",
+                     "Town and City")
+
+    def lighten(color, delta):
+        try:
+            r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
+        except (TypeError, ValueError):
+            return color
+        return "#{:02x}{:02x}{:02x}".format(
+            min(255, r + delta), min(255, g + delta), min(255, b + delta))
+
+    ROW_BG = BG_ACTIVE
+    TILE_BG = lighten(BG_ACTIVE, 16)
+    PLAY_BG = ACCENT
+    PLAY_HOVER = lighten(ACCENT, 24)
+
+    ICON_W = 150
+    GAP = 14
+    PAD_X = 14
+    NAME_Y = ICON_W + 6
+    PLAY_Y = ICON_W + 38
+    PLAY_H = 34
+    TILE_H = PLAY_Y + PLAY_H + 6
+
+    name_font = ("TkDefaultFont", 10, "bold")
+    measure_font = tkfont.Font(font=name_font)
+
+    search_row = tk.Frame(parent, bg=parent["bg"])
+    search_row.pack(anchor="w", fill="x", padx=pad, pady=(0, 8))
+    tk.Label(search_row, text="Search", bg=parent["bg"], fg=FG,
+             font=BODY_FONT).pack(side="left", padx=(0, 8))
+    search_var = tk.StringVar()
+    search_entry = tk.Entry(search_row, bg=INPUT_BG, fg=INPUT_FG,
+                            insertbackground=INPUT_FG, font=BODY_FONT,
+                            relief="flat", highlightthickness=1,
+                            highlightbackground=INPUT_BORDER,
+                            highlightcolor=ACCENT,
+                            textvariable=search_var)
+    search_entry.pack(side="left", fill="x", expand=True, ipady=6)
+    app.make_button(search_row, "Search",
+                    command=lambda: load(refresh=True),
+                    padx=16, pady=6).pack(side="left", padx=(8, 0))
+
+    filter_row = tk.Frame(parent, bg=parent["bg"])
+    filter_row.pack(anchor="w", fill="x", padx=pad, pady=(0, 6))
+    sort_lookup = {label: key for key, label in accounts.GAME_SORTS}
+    sort_var = tk.StringVar(value=accounts.GAME_SORTS[0][1])
+    tk.Label(filter_row, text="Browse", bg=parent["bg"], fg=FG,
+             font=("TkDefaultFont", 10)).pack(side="left", padx=(0, 6))
+    sort_box = ttk.Combobox(filter_row, state="readonly",
+                            font=("TkDefaultFont", 10), width=18,
+                            values=[label for _key, label in accounts.GAME_SORTS],
+                            textvariable=sort_var)
+    sort_box.pack(side="left", padx=(0, 12))
+    tk.Label(filter_row, text="Order", bg=parent["bg"], fg=FG,
+             font=("TkDefaultFont", 10)).pack(side="left", padx=(0, 6))
+    order_var = tk.StringVar(value=ORDERS[0])
+    order_box = ttk.Combobox(filter_row, state="readonly",
+                             font=("TkDefaultFont", 10), width=16,
+                             values=ORDERS, textvariable=order_var)
+    order_box.pack(side="left")
+
+    filter_row2 = tk.Frame(parent, bg=parent["bg"])
+    filter_row2.pack(anchor="w", fill="x", padx=pad, pady=(0, 6))
+    genre_var = tk.StringVar(value=ALL_GENRES)
+    maturity_var = tk.StringVar(value=ALL_MATURITY)
+    players_var = tk.StringVar(value="Any Players")
+    tk.Label(filter_row2, text="Genre", bg=parent["bg"], fg=FG,
+             font=("TkDefaultFont", 10)).pack(side="left", padx=(0, 6))
+    genre_box = ttk.Combobox(filter_row2, state="readonly",
+                             font=("TkDefaultFont", 10), width=22,
+                             values=[ALL_GENRES] + list(COMMON_GENRES),
+                             textvariable=genre_var)
+    genre_box.pack(side="left", padx=(0, 12))
+    tk.Label(filter_row2, text="Maturity", bg=parent["bg"], fg=FG,
+             font=("TkDefaultFont", 10)).pack(side="left", padx=(0, 6))
+    maturity_box = ttk.Combobox(
+        filter_row2, state="readonly", font=("TkDefaultFont", 10), width=12,
+        values=[ALL_MATURITY, "Minimal", "Mild", "Moderate", "Restricted"],
+        textvariable=maturity_var)
+    maturity_box.pack(side="left", padx=(0, 12))
+    tk.Label(filter_row2, text="Players", bg=parent["bg"], fg=FG,
+             font=("TkDefaultFont", 10)).pack(side="left", padx=(0, 6))
+    players_box = ttk.Combobox(filter_row2, state="readonly",
+                               font=("TkDefaultFont", 10), width=16,
+                               values=list(MIN_PLAYERS),
+                               textvariable=players_var)
+    players_box.pack(side="left")
+
+    status = tk.Label(parent, text="", bg=parent["bg"], fg=FG_DIM,
+                      font=("TkDefaultFont", 10), anchor="w",
+                      wraplength=520, justify="left")
+    status.pack(anchor="w", fill="x", padx=pad, pady=(0, 6))
+
+    load_more_btn = app.make_button(
+        parent, "Load More", command=lambda: on_more(),
+        padx=14, pady=6)
+
+    canvas = tk.Canvas(parent, bg=ROW_BG, highlightthickness=0,
+                       height=260)
+    canvas.pack(anchor="w", fill="x", padx=pad, pady=(0, 10))
+
+    holder = {"photos": {}}
+    state = {"games": [], "rows": [], "tiles": [], "hover": -1,
+             "hover_items": {}, "icon_items": {}, "width": 0, "height": 260,
+             "load_id": 0, "next": None, "limit": 30, "error": None,
+             "loading": False, "loaded": False, "debounce": None,
+             "icon_after": None, "requested": set()}
+
+    def fit_line(text):
+        while text and measure_font.measure(text + "…") > ICON_W:
+            text = text[:-1]
+        return text.rstrip() + "…" if text else "…"
+
+    def wrap_name(text, max_lines=2):
+        words = str(text or "Experience").split()
+        lines, cur, truncated = [], "", False
+        for word in words:
+            trial = f"{cur} {word}".strip()
+            if not cur or measure_font.measure(trial) <= ICON_W:
+                cur = trial
+            elif len(lines) + 1 < max_lines:
+                lines.append(cur)
+                cur = word
+            else:
+                truncated = True
+                break
+        if cur:
+            lines.append(fit_line(cur)
+                         if truncated or measure_font.measure(cur) > ICON_W
+                         else cur)
+        return lines or ["Experience"]
+
+    def filtered():
+        query = search_var.get().strip().lower()
+        genre = genre_var.get()
+        maturity = maturity_var.get().lower()
+        min_players = MIN_PLAYERS.get(players_var.get(), 0)
+        rows = []
+        for game in state["games"]:
+            if query and query not in game["name"].lower() \
+                    and query not in game["creator"].lower():
+                continue
+            if genre != ALL_GENRES \
+                    and (game["genre"] or "Unspecified") != genre:
+                continue
+            if maturity != ALL_MATURITY.lower() \
+                    and (game["maturity"] or "unknown") != maturity:
+                continue
+            if game["players"] < min_players:
+                continue
+            rows.append(game)
+        order = order_var.get()
+        if order == "Most Playing":
+            rows.sort(key=lambda g: g["players"], reverse=True)
+        elif order == "Top Rated":
+            rows.sort(key=lambda g: g["upvotes"] - g["downvotes"],
+                      reverse=True)
+        return rows
+
+    def update_genre_options():
+        seen = set(COMMON_GENRES)
+        for game in state["games"]:
+            if game["genre"]:
+                seen.add(game["genre"])
+        if genre_var.get() not in (ALL_GENRES,) and genre_var.get() not in seen:
+            genre_var.set(ALL_GENRES)
+        genre_box.configure(values=[ALL_GENRES] + sorted(seen))
+
+    def draw():
+        if not canvas.winfo_exists():
+            return
+        canvas.delete("all")
+        rows = filtered()[:state["limit"]]
+        state["rows"] = rows
+        state["tiles"] = []
+        state["hover_items"] = {}
+        state["icon_items"] = {}
+        real_w = canvas.winfo_width()
+        state["width"] = real_w
+        w = max(real_w, 420)
+        cols = max(1, (w - 2 * PAD_X + GAP) // (ICON_W + GAP))
+        col_w = max(ICON_W, (w - 2 * PAD_X + GAP) // cols - GAP)
+        tile_rows = max(1, math.ceil(len(rows) / cols)) if rows else 1
+        height = tile_rows * (TILE_H + GAP) + 4
+        if height != state["height"]:
+            state["height"] = height
+            canvas.configure(height=height)
+        if state["error"]:
+            status.configure(text=state["error"], fg=ERROR)
+        elif not state["games"] and not state["loading"]:
+            status.configure(text="no games found", fg=FG_DIM)
+        else:
+            status.configure(text="", fg=FG_DIM)
+        if not rows:
+            return
+
+        for idx, game in enumerate(rows):
+            x = PAD_X + (idx % cols) * (col_w + GAP)
+            y = (idx // cols) * (TILE_H + GAP) + 4
+            hovered = idx == state["hover"]
+            bg_id = canvas.create_rectangle(
+                x - 3, y - 3, x + col_w + 3, y + TILE_H + 1,
+                fill=TILE_BG if hovered else ROW_BG, outline="")
+            canvas.create_rectangle(x, y, x + ICON_W, y + ICON_W,
+                                    fill=TILE_BG, outline="")
+            canvas.create_text(x + ICON_W // 2, y + ICON_W // 2,
+                               text=str(game["name"])[:1].upper(),
+                               fill=FG_DIM,
+                               font=("TkDefaultFont", 36, "bold"))
+            img = holder["photos"].get(game["universe_id"])
+            img_id = canvas.create_image(x, y, anchor="nw")
+            if img:
+                canvas.itemconfigure(img_id, image=img)
+            state["icon_items"].setdefault(game["universe_id"], []).append(img_id)
+            canvas.create_text(x, y + NAME_Y, anchor="nw", tags="tile",
+                               fill=FG, font=name_font,
+                               text="\n".join(wrap_name(game["name"])))
+            play_id = canvas.create_rectangle(
+                x, y + PLAY_Y, x + col_w, y + PLAY_Y + PLAY_H,
+                fill=PLAY_HOVER if hovered else PLAY_BG, outline="",
+                tags="tile")
+            px, py = x + col_w // 2, y + PLAY_Y + PLAY_H // 2
+            canvas.create_polygon(px - 7, py - 9, px - 7, py + 9, px + 10, py,
+                                  fill=BUTTON_FG, outline="", tags="tile")
+            state["hover_items"][idx] = (bg_id, play_id)
+            state["tiles"].append(
+                (x - 3, y - 3, x + col_w + 3, y + TILE_H + 1, idx))
+        schedule_icons()
+
+    def tile_at(x, y):
+        for bx0, by0, bx1, by1, idx in state["tiles"]:
+            if bx0 <= x <= bx1 and by0 <= y <= by1:
+                return idx
+        return -1
+
+    def set_hover(hover):
+        old = state["hover"]
+        if old == hover:
+            return
+        items = state["hover_items"]
+        if old in items:
+            bg_id, play_id = items[old]
+            canvas.itemconfigure(bg_id, fill=ROW_BG)
+            canvas.itemconfigure(play_id, fill=PLAY_BG)
+        if hover in items:
+            bg_id, play_id = items[hover]
+            canvas.itemconfigure(bg_id, fill=TILE_BG)
+            canvas.itemconfigure(play_id, fill=PLAY_HOVER)
+        state["hover"] = hover
+        canvas.configure(cursor="hand2" if hover >= 0 else "")
+
+    def on_motion(e):
+        set_hover(tile_at(e.x, e.y))
+
+    def on_release(e):
+        idx = tile_at(e.x, e.y)
+        if idx < 0:
+            return
+        game = state["rows"][idx]
+        place_id = game.get("place_id")
+        if not place_id:
+            return
+        log.info(f"games: launching {game['name']} ({place_id})")
+        bootstrapper.open_in(
+            app, url=f"roblox://experiences/start?placeId={place_id}")
+
+    canvas.bind("<Configure>", lambda e: draw() if e.width != state["width"] else None)
+    canvas.bind("<Motion>", on_motion)
+    canvas.bind("<Leave>", lambda e: set_hover(-1))
+    canvas.bind("<ButtonRelease-1>", on_release)
+    for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        canvas.bind(event, lambda e: schedule_icons(250))
+
+    def visible_uids():
+        outer = None
+        w = canvas.master
+        while w is not None:
+            if isinstance(w, tk.Canvas) and getattr(
+                    w, "_lution_scrollable", False):
+                outer = w
+                break
+            w = w.master
+        if outer is not None and not getattr(
+                outer, "_games_icons_bound", False):
+            outer.bind("<Configure>",
+                       lambda e: schedule_icons(300), add="+")
+            outer._games_icons_bound = True
+        if outer is None:
+            return [g["universe_id"] for g in state["rows"]
+                    if g["universe_id"] not in holder["photos"]
+                    and g["universe_id"] not in state["requested"]]
+        sr = outer.cget("scrollregion")
+        try:
+            y1 = float(sr.split()[3])
+        except (AttributeError, IndexError, ValueError):
+            y1 = outer.winfo_height()
+        top, bottom = outer.yview()
+        pad = outer.winfo_height()
+        vy0 = top * y1 - pad
+        vy1 = bottom * y1 + pad
+        offset = canvas.winfo_y()
+        uids = []
+        for bx0, by0, bx1, by1, idx in state["tiles"]:
+            gy0 = offset + by0
+            gy1 = offset + by1
+            if gy1 >= vy0 and gy0 <= vy1:
+                uid = state["rows"][idx]["universe_id"]
+                if uid and uid not in holder["photos"] \
+                        and uid not in state["requested"]:
+                    uids.append(uid)
+        return uids
+
+    def load_visible_icons():
+        state["icon_after"] = None
+        uids = visible_uids()
+        if not uids:
+            return
+        state["requested"].update(uids)
+        load_icons(uids, state["load_id"])
+
+    def schedule_icons(delay=700):
+        if state["icon_after"] is not None:
+            try:
+                app.after_cancel(state["icon_after"])
+            except tk.TclError:
+                pass
+        state["icon_after"] = app.after(delay, load_visible_icons)
+
+    def load_icons(uids, load_id):
+        uids = [u for u in uids if u and u not in holder["photos"]]
+        if not uids:
+            return
+
+        def on_batch(batch):
+            def apply():
+                if load_id != state["load_id"] or not canvas.winfo_exists():
+                    return
+                changed = []
+                for uid, path in batch.items():
+                    uid = int(uid)
+                    if not path or uid in holder["photos"]:
+                        continue
+                    try:
+                        img = _fit_icon(tk.PhotoImage(file=str(path)), ICON_W)
+                    except (tk.TclError, OSError, ValueError):
+                        continue
+                    holder["photos"][uid] = img
+                    changed.append((uid, img))
+                for uid, img in changed:
+                    for item_id in state["icon_items"].get(uid, ()):
+                        canvas.itemconfigure(item_id, image=img)
+            app.after(0, apply)
+
+        try:
+            accounts.download_game_icons(uids, on_batch=on_batch)
+        except Exception as e:
+            log.debug(f"games: icon download failed: {e}")
+
+    def update_more_button():
+        if state["next"]:
+            load_more_btn.configure(text="Load More")
+            load_more_btn.pack(anchor="w", padx=pad, pady=(0, 8))
+        elif len(filtered()) > state["limit"]:
+            load_more_btn.configure(text="Show More")
+            load_more_btn.pack(anchor="w", padx=pad, pady=(0, 8))
+        else:
+            load_more_btn.pack_forget()
+
+    def on_more():
+        if state["next"]:
+            load(page_token=state["next"])
+        else:
+            state["limit"] += 30
+            update_more_button()
+            draw()
+
+    def load(refresh=False, page_token=""):
+        state["load_id"] += 1
+        load_id = state["load_id"]
+        query = search_var.get().strip()
+        sort_id = sort_lookup.get(sort_var.get(), accounts.GAME_SORTS[0][0])
+        state["error"] = None
+        state["loading"] = True
+        status.configure(text="", fg=FG_DIM)
+        if not page_token:
+            state["limit"] = 30
+            load_more_btn.pack_forget()
+
+        def worker():
+            try:
+                if query:
+                    games, next_token = accounts.search_games(
+                        query, page_token=page_token, refresh=refresh)
+                else:
+                    games, next_token = accounts.discover_games(
+                        sort=sort_id, refresh=refresh)
+                err = None
+            except Exception as e:
+                log.warning(f"games browser failed: {e}")
+                games, next_token, err = [], None, str(e)
+
+            def done():
+                if load_id != state["load_id"] or not canvas.winfo_exists():
+                    return
+                if page_token:
+                    existing = {g["universe_id"] for g in state["games"]}
+                    state["games"].extend(g for g in games
+                                          if g["universe_id"] not in existing)
+                else:
+                    state["games"] = games
+                state["next"] = next_token
+                state["error"] = err
+                state["loading"] = False
+                state["hover"] = -1
+                update_genre_options()
+                draw()
+                update_more_button()
+            app.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_search_change(*_args):
+        if state["debounce"] is not None:
+            try:
+                app.after_cancel(state["debounce"])
+            except tk.TclError:
+                pass
+        state["debounce"] = app.after(400, lambda: load())
+
+    search_var.trace_add("write", on_search_change)
+    search_entry.bind("<Return>", lambda e: load())
+    sort_box.bind("<<ComboboxSelected>>", lambda e: load())
+    def on_filter_change(_event=None):
+        draw()
+        update_more_button()
+
+    for box in (genre_box, maturity_box, players_box, order_box):
+        box.bind("<<ComboboxSelected>>", on_filter_change)
+
+    def on_page_shown(page_name):
+        if page_name == "Games" and not state["loaded"]:
+            state["loaded"] = True
+            load()
+
+    try:
+        app.page_shown_listeners.append(on_page_shown)
+    except AttributeError:
+        pass
+
+
 def build_playhistory(app, parent, pad):
     import threading
 
@@ -1904,6 +3226,8 @@ def build_playhistory(app, parent, pad):
     list_frame.pack(anchor="w", fill="x", padx=pad, pady=(0, 6))
 
     def render(entries, names, times=None, total=None):
+        if not list_frame.winfo_exists():
+            return
         times = times or {}
         for w in list_frame.winfo_children():
             w.destroy()
@@ -1981,7 +3305,7 @@ def build_playhistory(app, parent, pad):
         threading.Thread(target=worker, daemon=True).start()
 
     def on_page_shown(page_name):
-        if page_name == "Home":
+        if page_name == "Launcher":
             refresh()
 
     try:
@@ -2384,6 +3708,21 @@ def build_restartsetup(app, parent, pad):
                     command=lambda: setup.restart(app)
                     ).pack(anchor="w", padx=pad, pady=(4, 4))
 
+def _darken(color, amount):
+    try:
+        r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
+    except (TypeError, ValueError):
+        return color
+    return "#{:02x}{:02x}{:02x}".format(
+        max(0, r - amount), max(0, g - amount), max(0, b - amount))
+
+
+def _pack_row_button(btn, parent, pad):
+    if getattr(parent, "_lution_row", False):
+        btn.pack(side="left", padx=(pad, pad + 10), pady=(4, 4))
+    else:
+        btn.pack(anchor="w", padx=pad, pady=(4, 4))
+
 def build_soberlauncher(app, parent, pad):
     import log
 
@@ -2391,8 +3730,8 @@ def build_soberlauncher(app, parent, pad):
         log.info("Launch Sober clicked")
         bootstrapper.open_in(app)
 
-    app.make_button(parent, "Launch Sober", command=run
-                    ).pack(anchor="w", padx=pad, pady=(4, 4))
+    _pack_row_button(app.make_button(parent, "Launch Sober", command=run),
+                     parent, pad)
 
 def build_sobersettings(app, parent, pad):
     import log
@@ -2403,8 +3742,8 @@ def build_sobersettings(app, parent, pad):
         cmd = ["flatpak", "run"] + ([flag] if flag else []) + ["org.vinegarhq.Sober", "config"]
         subprocess.Popen(cmd, env=sober.clean_env())
 
-    app.make_button(parent, "Open Sober Settings", command=open_settings
-                     ).pack(anchor="w", padx=pad, pady=(4, 4))
+    _pack_row_button(app.make_button(parent, "Open Sober Settings",
+                                     command=open_settings), parent, pad)
 
 def build_bootstrapper(app, parent, pad):
     cfg = bootstrapper.get_config()
@@ -2680,7 +4019,7 @@ def build_soberguide(app, parent, pad):
 
     btn = app.make_button(parent, "How to uninstall / update / install Sober",
                           command=open_guide)
-    btn.pack(anchor="w", padx=pad, pady=(4, 4))
+    _pack_row_button(btn, parent, pad)
 
 def build_resetall(app, parent, pad):
     status = tk.Label(parent, text="", bg=parent["bg"], fg=FG_DIM,
@@ -2760,8 +4099,8 @@ def build_backupmanager(app, parent, pad):
 def build_serversel(app, parent, pad):
     import threading
 
+    import accounts
     import bootstrapper
-    import history
     import regions
 
     status = tk.Label(parent, text="", bg=parent["bg"], fg=FG_DIM,
@@ -2783,18 +4122,18 @@ def build_serversel(app, parent, pad):
                            highlightcolor=ACCENT)
     place_entry.pack(side="left", fill="x", expand=True, ipady=6)
 
-    history_map = {}
-    history_box = ttk.Combobox(place_row, values=[], state="readonly",
+    continue_map = {}
+    continue_box = ttk.Combobox(place_row, values=[], state="readonly",
                                font=BODY_FONT, width=28)
-    history_box.pack(side="left", padx=(8, 0))
+    continue_box.pack(side="left", padx=(8, 0))
 
-    def on_history_pick(_event):
-        pid = history_map.get(history_box.get())
+    def on_continue_pick(_event):
+        pid = continue_map.get(continue_box.get())
         if pid:
             place_var.set(pid)
             refresh_regions()
 
-    history_box.bind("<<ComboboxSelected>>", on_history_pick)
+    continue_box.bind("<<ComboboxSelected>>", on_continue_pick)
 
     region_row = tk.Frame(parent, bg=parent["bg"])
     region_row.pack(anchor="w", fill="x", padx=pad, pady=(0, 6))
@@ -2813,16 +4152,42 @@ def build_serversel(app, parent, pad):
 
     busy = {"find": False}
 
-    def render_history():
-        entries = history.get_history()
-        names = history.load_name_cache()
-        labels = []
-        history_map.clear()
-        for place_id, _ts in entries:
-            label = f"{names.get(place_id, f'Place {place_id}')} ({place_id})"
-            labels.append(label)
-            history_map[label] = place_id
-        history_box.configure(values=labels)
+    continue_req = {"id": 0}
+
+    def render_continue():
+        req = continue_req["id"] + 1
+        continue_req["id"] = req
+
+        def worker():
+            try:
+                rows = accounts.continue_games("continue")
+                err = None
+            except Exception as e:
+                log.warning(f"Servers: continue games failed: {e}")
+                rows, err = [], str(e)
+
+            def done():
+                if req != continue_req["id"]:
+                    return
+                continue_map.clear()
+                labels = []
+                if err:
+                    status.configure(text=f"Could not load continue games: {err}",
+                                     fg=ERROR)
+                    continue_box.configure(values=[])
+                    return
+                for row in rows:
+                    pid = row.get("place_id")
+                    if pid is None or not str(pid).isdigit():
+                        continue
+                    label = f"{row.get('name') or f'Place {pid}'} ({pid})"
+                    labels.append(label)
+                    continue_map[label] = str(pid)
+                continue_box.configure(values=labels)
+
+            app.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def clear_rows():
         for w in list_frame.winfo_children():
@@ -2937,7 +4302,7 @@ def build_serversel(app, parent, pad):
 
     def on_page_shown(page_name):
         if page_name == "Servers":
-            render_history()
+            render_continue()
             refresh_regions()
 
     try:
@@ -2948,14 +4313,14 @@ def build_serversel(app, parent, pad):
     app.make_button(region_row, "Find servers", command=find
                     ).pack(side="left", padx=(10, 0))
 
-    render_history()
+    render_continue()
     status.configure(text="choose a game and region", fg=FG_DIM)
 
 
 def build_shortcuts(app, parent, pad):
     import threading
 
-    import history
+    import accounts
     import shortcuts as game_shortcuts
 
     status = tk.Label(parent, text="", bg=parent["bg"], fg=FG_DIM,
@@ -2980,8 +4345,8 @@ def build_shortcuts(app, parent, pad):
     busy = {"on": False}
     list_frame = tk.Frame(parent, bg=parent["bg"])
     list_frame.pack(anchor="w", fill="x", padx=pad, pady=(0, 8))
-    history_frame = tk.Frame(parent, bg=parent["bg"])
-    history_frame.pack(anchor="w", fill="x", padx=pad, pady=(0, 8))
+    continue_frame = tk.Frame(parent, bg=parent["bg"])
+    continue_frame.pack(anchor="w", fill="x", padx=pad, pady=(0, 8))
 
     def create(place_id, name=None):
         if busy["on"]:
@@ -3065,47 +4430,72 @@ def build_shortcuts(app, parent, pad):
                             bg=BG_SIDEBAR, fg=ERROR, padx=12, pady=5
                             ).pack(side="right", padx=(0, 8))
 
-    def render_history():
-        for w in history_frame.winfo_children():
-            w.destroy()
+    continue_req = {"id": 0}
 
-        entries = history.get_history()
-        if not entries:
-            return
+    def render_continue():
+        req = continue_req["id"] + 1
+        continue_req["id"] = req
 
-        names = history.load_name_cache()
-        have = {row["place_id"] for row in game_shortcuts.list_shortcuts()}
-        missing = [pid for pid, _ts in entries if pid not in have]
-        if not missing:
-            return
+        def worker():
+            try:
+                rows = accounts.continue_games("continue")
+                err = None
+            except Exception as e:
+                log.warning(f"Shortcuts: continue games failed: {e}")
+                rows, err = [], str(e)
 
-        tk.Label(history_frame, text="From play history", bg=parent["bg"],
-                 fg=FG, font=("TkDefaultFont", 13, "bold"), anchor="w"
-                 ).pack(anchor="w", pady=(6, 4))
+            def done():
+                if req != continue_req["id"]:
+                    return
+                for w in continue_frame.winfo_children():
+                    w.destroy()
+                if err:
+                    tk.Label(continue_frame,
+                             text=f"Could not load continue games: {err}",
+                             bg=parent["bg"], fg=ERROR,
+                             font=("TkDefaultFont", 10), wraplength=500,
+                             justify="left").pack(anchor="w", padx=4, pady=4)
+                    return
+                have = {str(row["place_id"])
+                        for row in game_shortcuts.list_shortcuts()}
+                missing = [row for row in rows
+                           if row.get("place_id") is not None
+                           and str(row.get("place_id")).isdigit()
+                           and str(row.get("place_id")) not in have]
+                if not missing:
+                    return
+                tk.Label(continue_frame, text="From continue",
+                         bg=parent["bg"], fg=FG,
+                         font=("TkDefaultFont", 13, "bold"), anchor="w"
+                         ).pack(anchor="w", pady=(6, 4))
+                for row in missing:
+                    pid = str(row["place_id"])
+                    name = row.get("name") or f"Place {pid}"
+                    frame = tk.Frame(continue_frame, bg=BG_ACTIVE,
+                                     highlightthickness=1,
+                                     highlightbackground=BORDER)
+                    frame.pack(anchor="w", fill="x", pady=2)
+                    tk.Label(frame, text=name, bg=BG_ACTIVE, fg=FG,
+                             font=("TkDefaultFont", 11), anchor="w",
+                             padx=12).pack(side="left", fill="x", expand=True,
+                                           ipady=5)
 
-        for place_id in missing:
-            frame = tk.Frame(history_frame, bg=BG_ACTIVE,
-                             highlightthickness=1,
-                             highlightbackground=BORDER)
-            frame.pack(anchor="w", fill="x", pady=2)
+                    def add(p=pid, n=name):
+                        create(p, name=n)
 
-            tk.Label(frame, text=names.get(place_id, f"Place {place_id}"),
-                     bg=BG_ACTIVE, fg=FG, font=("TkDefaultFont", 11),
-                     anchor="w", padx=12).pack(side="left", fill="x",
-                                               expand=True, ipady=5)
+                    app.make_button(frame, "Add", command=add, padx=12, pady=5
+                                    ).pack(side="right", padx=(0, 8))
 
-            def add(p=place_id, n=names.get(place_id)):
-                create(p, name=n)
+            app.after(0, done)
 
-            app.make_button(frame, "Add", command=add, padx=12, pady=5
-                            ).pack(side="right", padx=(0, 8))
+        threading.Thread(target=worker, daemon=True).start()
 
     def render_all():
         render_shortcuts()
-        render_history()
+        render_continue()
 
     def on_page_shown(page_name):
-        if page_name == "Home":
+        if page_name in ("Config", "Home"):
             render_all()
 
     try:
@@ -3155,18 +4545,91 @@ def build_account(app, parent, pad):
     accounts_frame = tk.Frame(parent, bg=parent["bg"])
     accounts_frame.pack(anchor="w", fill="x", padx=pad, pady=(0, 8))
 
-    friends_frame = tk.Frame(parent, bg=parent["bg"])
-    friends_frame.pack(anchor="w", fill="x", padx=pad, pady=(0, 8))
-
     def clear(widget):
         for w in widget.winfo_children():
             w.destroy()
+
+    def show_relogin(account):
+        win = tk.Toplevel(app, bg=BG)
+        win.title("Sign in required")
+        win.configure(bg=BG)
+        win.transient(app)
+        win.grab_set()
+        name = account.get("display_name") or account.get("name") or "this account"
+        tk.Label(win, text=f"You have to login to {name} again inside Sober.",
+                 bg=BG, fg=FG, font=BODY_FONT, wraplength=360,
+                 justify="left").pack(anchor="w", padx=18, pady=(18, 14))
+        btn_row = tk.Frame(win, bg=BG)
+        btn_row.pack(fill="x", padx=18, pady=(0, 16))
+        app.make_button(btn_row, "OK", command=win.destroy,
+                        padx=16, pady=6).pack(side="right", padx=(8, 0))
+        app.make_button(btn_row, "Launch Sober",
+                        command=lambda: (win.destroy(), bootstrapper.open_in(app)),
+                        padx=14, pady=6).pack(side="right")
+        _fit(win, 420, 160)
+
+    def monitor_switch(account):
+        target = account.get("name") or ""
+        for _ in range(30):
+            time.sleep(2)
+            try:
+                user = accounts.current_user()
+            except Exception:
+                continue
+            if user.get("name") == target:
+                def apply():
+                    refresh_home_widgets()
+                    try:
+                        if not card.winfo_exists():
+                            return
+                    except tk.TclError:
+                        return
+                    status.configure(
+                        text=f"Switched to {target}. Press Play to launch.",
+                        fg=ACCENT)
+                    load(refresh=True)
+                app.after(0, apply)
+                return
+
+        def fallback():
+            try:
+                if not card.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            status.configure(
+                text=f"Couldn't confirm the switch to {target}. "
+                     f"Check Sober and try again.",
+                fg=FG_DIM)
+
+        app.after(0, fallback)
+
+    def do_switch(account):
+        def worker():
+            try:
+                accounts.switch_account(account)
+                err = None
+            except Exception as e:
+                err = str(e)
+
+            def done():
+                if err:
+                    status.configure(text=err, fg=ERROR)
+                else:
+                    status.configure(
+                        text=f"Switching to {account.get('name')}...",
+                        fg=FG_DIM)
+                    threading.Thread(target=monitor_switch,
+                                     args=(account,), daemon=True).start()
+
+            app.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def render(data):
         holder["images"].clear()
         user = data["user"]
         avatars = data.get("avatars") or {}
-        presence = data.get("presence") or {}
 
         clear(card)
         inner = tk.Frame(card, bg=BG_ACTIVE)
@@ -3192,7 +4655,7 @@ def build_account(app, parent, pad):
         clear(accounts_frame)
         rows = data.get("accounts") or []
         if rows:
-            tk.Label(accounts_frame, text="Accounts in the \"switch accounts\" menu",
+            tk.Label(accounts_frame, text="Saved accounts",
                      bg=parent["bg"], fg=FG,
                      font=("TkDefaultFont", 13, "bold"), anchor="w"
                      ).pack(anchor="w", pady=(0, 4))
@@ -3221,83 +4684,17 @@ def build_account(app, parent, pad):
                     tk.Label(row, text="in use", bg=BG_ACTIVE, fg=ACCENT,
                              font=("TkDefaultFont", 10, "bold"),
                              padx=8).pack(side="right")
-                elif account.get("signed_out"):
-                    tk.Label(row, text="signed out", bg=BG_ACTIVE, fg=FG_DIM,
-                             font=("TkDefaultFont", 10), padx=8
-                             ).pack(side="right")
                 else:
-                    tk.Label(row, text="saved", bg=BG_ACTIVE, fg=FG_DIM,
-                             font=("TkDefaultFont", 10), padx=8
-                             ).pack(side="right")
+                    quick = accounts.can_quick_switch(account)
+                    action = (lambda a=account: do_switch(a)) if quick \
+                        else (lambda a=account: show_relogin(a))
+                    app.make_button(
+                        row, "Switch",
+                        command=action,
+                        bg=BUTTON_BG if quick else _darken(BUTTON_BG, 55),
+                        fg=BUTTON_FG, padx=12, pady=5
+                    ).pack(side="right", padx=(0, 4))
 
-        clear(friends_frame)
-        friends = list(data.get("friends") or [])
-
-        def rank(friend):
-            kind = (presence.get(friend["id"]) or {}).get("type",
-                                                          accounts.OFFLINE)
-            return {accounts.IN_GAME: 0, accounts.ONLINE: 1}.get(kind, 2)
-
-        friends.sort(key=lambda f: (rank(f), f["display_name"].lower()))
-
-        tk.Label(friends_frame, text="Friends", bg=parent["bg"], fg=FG,
-                 font=("TkDefaultFont", 13, "bold"), anchor="w"
-                 ).pack(anchor="w", pady=(0, 4))
-
-        if not friends:
-            tk.Label(friends_frame, text="haha you have no friends L bozo",
-                     bg=parent["bg"], fg=FG_DIM,
-                     font=("TkDefaultFont", 10)).pack(anchor="w", padx=4)
-            return
-
-        box = tk.Frame(friends_frame, bg=BG_ACTIVE, highlightthickness=1,
-                       highlightbackground=BORDER)
-        box.pack(anchor="w", fill="x")
-
-        for friend in friends:
-            here = presence.get(friend["id"]) or {}
-            label, kind = accounts.status_text(here)
-
-            row = tk.Frame(box, bg=BG_ACTIVE)
-            row.pack(anchor="w", fill="x", padx=10, pady=3)
-
-            avatar = _load_avatar(avatars.get(str(friend["id"])), size=36)
-            if avatar:
-                holder["images"].append(avatar)
-                tk.Label(row, image=avatar, bg=BG_ACTIVE).pack(
-                    side="left", padx=(0, 10))
-
-            text = friend["display_name"]
-            if friend["name"] and friend["name"] != friend["display_name"]:
-                text += f" (@{friend['name']})"
-
-            info = tk.Frame(row, bg=BG_ACTIVE)
-            info.pack(side="left", anchor="w", pady=2)
-            tk.Label(info, text=text, bg=BG_ACTIVE, fg=FG,
-                     font=("TkDefaultFont", 11, "bold"), anchor="w"
-                     ).pack(anchor="w")
-            tk.Label(info, text=label, bg=BG_ACTIVE,
-                     fg=ACCENT if kind == accounts.IN_GAME else FG_DIM,
-                     font=("TkDefaultFont", 10), anchor="w").pack(anchor="w")
-
-            if kind == accounts.IN_GAME:
-                url = accounts.join_url(here)
-
-                def join(target=url, who=friend["display_name"]):
-                    if not target:
-                        return
-                    log.info(f"Friends: joining {who}")
-                    bootstrapper.open_in(app, url=target)
-
-                app.make_button(row, "Join", command=join, padx=14, pady=5
-                                ).pack(side="right", padx=(0, 4))
-            elif kind == accounts.IN_STUDIO:
-                tk.Label(row, text="studio", bg=BG_ACTIVE, fg=FG_DIM,
-                         font=("TkDefaultFont", 10), padx=8
-                         ).pack(side="right")
-            else:
-                tk.Label(row, text="", bg=BG_ACTIVE, width=6
-                         ).pack(side="right")
 
     loading = {"busy": False}
 
@@ -3321,7 +4718,6 @@ def build_account(app, parent, pad):
                     status.configure(text=err, fg=ERROR)
                     clear(card)
                     clear(accounts_frame)
-                    clear(friends_frame)
                     return
                 status.configure(text="", fg=FG_DIM)
                 render(data)
